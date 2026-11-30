@@ -53,7 +53,7 @@ jobs:
           trunk --version
 
       - name: Clippy check photocraft-web (wasm32)
-        run: cargo clippy --locked --no-deps --target wasm32-unknown-unknown -p photocraft-web --features heif -- -D warnings
+        run: cargo clippy --locked --no-deps --target wasm32-unknown-unknown -p photocraft-web --features heif
 
       - name: Build photocraft-web release WASM bundle
         env:

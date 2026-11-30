@@ -334,7 +334,7 @@ fn post_to_parent(payload: &js_sys::Object) -> Result<(), String> {
     let Some(parent) = window.parent().ok().flatten() else {
         return Err("no parent window".into());
     };
-    if wasm_bindgen::JsValue::from(&parent).strict_eq(&wasm_bindgen::JsValue::from(&window)) {
+    if js_sys::Object::is(parent.as_ref(), window.as_ref()) {
         return Err("window has no parent".into());
     }
     let origin = window.location().origin().map_err(|e| format!("{e:?}"))?;
