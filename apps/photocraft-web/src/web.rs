@@ -62,6 +62,9 @@ pub fn start() {
         };
         let q = query();
         let force_cpu = q.contains("cpu");
+        let embed_mode = query_param(&q, "embed").is_some_and(|v| v == "1" || v == "true");
+        let initial_src = query_param(&q, "src");
+        let initial_name = query_param(&q, "name");
         // `?free-mb=N`: the memory gates and the low-memory warning see only N MiB (diagnostics).
         if let Some(mb) = crate::diagnostics::free_mb(&q) {
             photocraft_raster::headroom::simulate_available(Some(crate::diagnostics::free_bytes(mb)));
@@ -98,13 +101,14 @@ pub fn start() {
                     PhotocraftApp::setup_context(&cc.egui_ctx, AppTheme::pro());
                     let inbox: Inbox = Arc::default();
                     let place_inbox: PlaceInbox = Arc::default();
+                    let active_doc_id: Arc<Mutex<Option<photocraft_doc::DocId>>> = Arc::default();
                     let served: Served = Arc::default();
                     load_font_manifest(served.clone(), cc.egui_ctx.clone());
                     let (session, warnings) = crate::preset_bridge::session(presets.clone());
                     let actions_revision = session.actions().list.revision();
                     preset_warnings.extend(warnings);
                     let drag = listen_drag(&pen_target);
-                    let mut services = services(inbox.clone(), place_inbox.clone(), drag_pos_service(pen_target.clone(), drag));
+                    let mut services = services(inbox.clone(), place_inbox.clone(), drag_pos_service(pen_target.clone(), drag), embed_mode);
                     let mut initial = Some(load_initial_preferences(&presets, database.is_some() && !session.actions().list.actions().is_empty()));
                     services.load_prefs = Some(Box::new(move || initial.take().unwrap_or_else(stored_preferences)));
                     let mut app = PhotocraftApp::with_context(cc.egui_ctx.clone(), session, services);
@@ -125,13 +129,24 @@ pub fn start() {
                         log::info!("photocraft-web: wgpu backend {:?}", rs.adapter.get_info().backend);
                         app.set_wgpu(rs);
                     }
+                    if let Some(src) = initial_src.clone() {
+                        load_initial_url_document(src, initial_name.clone(), inbox.clone(), cc.egui_ctx.clone());
+                    }
+                    if embed_mode {
+                        install_embed_message_listener(inbox.clone(), place_inbox.clone(), active_doc_id.clone(), cc.egui_ctx.clone());
+                        post_ready_to_parent();
+                    }
                     let unsaved = Arc::new(AtomicBool::new(false));
                     guard_unload(unsaved.clone());
                     Ok(Box::new(WebShell {
                         app,
                         inbox,
                         place_inbox,
+                        active_doc_id,
                         unsaved,
+                        embed_mode,
+                        last_posted_dirty: None,
+                        last_posted_name: String::new(),
                         served,
                         database,
                         presets,
@@ -300,6 +315,144 @@ fn query() -> String {
     web_sys::window().and_then(|w| w.location().search().ok()).unwrap_or_default()
 }
 
+fn query_param(search: &str, key: &str) -> Option<String> {
+    let trimmed = search.trim_start_matches('?');
+    for pair in trimmed.split('&') {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        let decoded_k = js_sys::decode_uri_component(k).ok().map(String::from).unwrap_or_else(|| k.to_owned());
+        if decoded_k == key {
+            return Some(js_sys::decode_uri_component(v).ok().map(String::from).unwrap_or_else(|| v.to_owned()));
+        }
+    }
+    None
+}
+
+fn post_to_parent(payload: &js_sys::Object) -> Result<(), String> {
+    let window = web_sys::window().ok_or("no window")?;
+    let Some(parent) = window.parent().ok().flatten() else {
+        return Err("no parent window".into());
+    };
+    if wasm_bindgen::JsValue::from(&parent).strict_eq(&wasm_bindgen::JsValue::from(&window)) {
+        return Err("window has no parent".into());
+    }
+    let origin = window.location().origin().map_err(|e| format!("{e:?}"))?;
+    parent.post_message(payload.as_ref(), &origin).map_err(|e| format!("{e:?}"))
+}
+
+fn post_ready_to_parent() {
+    let obj = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(&obj, &wasm_bindgen::JsValue::from_str("type"), &wasm_bindgen::JsValue::from_str("pc:ready"));
+    let _ = post_to_parent(&obj);
+}
+
+fn post_state_to_parent(dirty: bool, active_name: &str) {
+    let obj = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(&obj, &wasm_bindgen::JsValue::from_str("type"), &wasm_bindgen::JsValue::from_str("pc:state"));
+    let _ = js_sys::Reflect::set(&obj, &wasm_bindgen::JsValue::from_str("dirty"), &wasm_bindgen::JsValue::from_bool(dirty));
+    let _ = js_sys::Reflect::set(&obj, &wasm_bindgen::JsValue::from_str("activeName"), &wasm_bindgen::JsValue::from_str(active_name));
+    let _ = post_to_parent(&obj);
+}
+
+fn post_save_to_parent(path: &str, bytes: &[u8]) -> Result<(), String> {
+    let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "photocraft".into());
+    let obj = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(&obj, &wasm_bindgen::JsValue::from_str("type"), &wasm_bindgen::JsValue::from_str("pc:save"));
+    let _ = js_sys::Reflect::set(&obj, &wasm_bindgen::JsValue::from_str("path"), &wasm_bindgen::JsValue::from_str(path));
+    let _ = js_sys::Reflect::set(&obj, &wasm_bindgen::JsValue::from_str("name"), &wasm_bindgen::JsValue::from_str(&name));
+    let arr = js_sys::Uint8Array::from(bytes);
+    let _ = js_sys::Reflect::set(&obj, &wasm_bindgen::JsValue::from_str("bytes"), arr.as_ref());
+    post_to_parent(&obj)
+}
+
+fn extract_js_bytes(val: &wasm_bindgen::JsValue) -> Option<Vec<u8>> {
+    if let Some(arr) = val.dyn_ref::<js_sys::Uint8Array>() {
+        return Some(arr.to_vec());
+    }
+    val.dyn_ref::<js_sys::ArrayBuffer>().map(|buf| js_sys::Uint8Array::new(buf).to_vec())
+}
+
+fn install_embed_message_listener(
+    inbox: Inbox,
+    place_inbox: PlaceInbox,
+    active_doc_id: Arc<Mutex<Option<photocraft_doc::DocId>>>,
+    ctx: egui::Context,
+) {
+    use wasm_bindgen::closure::Closure;
+    let Some(window) = web_sys::window() else { return };
+    let cb = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |ev: web_sys::MessageEvent| {
+        let Ok(expected_origin) = web_sys::window().and_then(|w| w.location().origin().ok()).ok_or(()) else {
+            return;
+        };
+        if ev.origin() != expected_origin {
+            return;
+        }
+        let data = ev.data();
+        let Ok(kind_val) = js_sys::Reflect::get(&data, &wasm_bindgen::JsValue::from_str("type")) else {
+            return;
+        };
+        let Some(kind) = kind_val.as_string() else {
+            return;
+        };
+        if kind != "pc:open" && kind != "pc:place" {
+            return;
+        }
+        let name = js_sys::Reflect::get(&data, &wasm_bindgen::JsValue::from_str("name"))
+            .ok()
+            .and_then(|v| v.as_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "document.png".into());
+        let Ok(bytes_val) = js_sys::Reflect::get(&data, &wasm_bindgen::JsValue::from_str("bytes")) else {
+            return;
+        };
+        let Some(bytes) = extract_js_bytes(&bytes_val) else {
+            return;
+        };
+        if kind == "pc:place"
+            && let Some(doc_id) = *active_doc_id.lock().unwrap_or_else(PoisonError::into_inner)
+        {
+            place_inbox.lock().unwrap_or_else(PoisonError::into_inner).push((doc_id, name, bytes));
+            ctx.request_repaint();
+            return;
+        }
+        inbox.lock().unwrap_or_else(PoisonError::into_inner).push((name, bytes));
+        ctx.request_repaint();
+    });
+    if window.add_event_listener_with_callback("message", cb.as_ref().unchecked_ref()).is_ok() {
+        cb.forget();
+    }
+}
+
+fn load_initial_url_document(src: String, name_override: Option<String>, inbox: Inbox, ctx: egui::Context) {
+    if !src.starts_with('/') || src.starts_with("//") {
+        return;
+    }
+    let fallback_name = name_override.filter(|s| !s.is_empty()).unwrap_or_else(|| {
+        let clean = src.split('?').next().unwrap_or(&src);
+        clean.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or("document").to_owned()
+    });
+    wasm_bindgen_futures::spawn_local(async move {
+        use wasm_bindgen_futures::JsFuture;
+        let Some(window) = web_sys::window() else { return };
+        let init = web_sys::RequestInit::new();
+        init.set_mode(web_sys::RequestMode::SameOrigin);
+        init.set_credentials(web_sys::RequestCredentials::SameOrigin);
+        let req = window.fetch_with_str_and_init(&src, &init);
+        let Ok(resp_val) = JsFuture::from(req).await else { return };
+        let Ok(resp) = resp_val.dyn_into::<web_sys::Response>() else { return };
+        if !resp.ok() {
+            log::error!("photocraft-web: failed to load initial src {src}: HTTP {}", resp.status());
+            return;
+        }
+        let Ok(buf_prom) = resp.array_buffer() else { return };
+        let Ok(buf) = JsFuture::from(buf_prom).await else { return };
+        let bytes = js_sys::Uint8Array::new(&buf).to_vec();
+        inbox.lock().unwrap_or_else(PoisonError::into_inner).push((fallback_name, bytes));
+        ctx.request_repaint();
+    });
+}
+
 /// Reads the served font manifest, if the host has one, and lists its families in the font menus.
 fn load_font_manifest(served: Served, ctx: egui::Context) {
     wasm_bindgen_futures::spawn_local(async move {
@@ -368,8 +521,16 @@ struct WebShell {
     inbox: Inbox,
     /// Dropped files to place on the active document's canvas.
     place_inbox: PlaceInbox,
+    /// Active document id shared with the embed `message` listener.
+    active_doc_id: Arc<Mutex<Option<photocraft_doc::DocId>>>,
     /// Read by the `beforeunload` listener ([`guard_unload`]).
     unsaved: Arc<AtomicBool>,
+    /// Whether this instance is running inside a parent frame (`?embed=1`).
+    embed_mode: bool,
+    /// Last dirty state reported to parent window.
+    last_posted_dirty: Option<bool>,
+    /// Last active document name reported to parent window.
+    last_posted_name: String,
     served: Served,
     database: Option<web_sys::IdbDatabase>,
     presets: crate::preset_bridge::Bridge,
@@ -500,7 +661,18 @@ impl eframe::App for WebShell {
         }
         self.serve_fonts(ctx);
         self.app.logic_frame(ctx, frame);
+        let active = self.app.session.active().map(|st| (st.doc.id, st.doc.name.clone()));
+        *self.active_doc_id.lock().unwrap_or_else(PoisonError::into_inner) = active.as_ref().map(|(id, _)| *id);
         self.save_presets(ctx);
+        if self.embed_mode {
+            let dirty = self.app.has_unsaved_work();
+            let active_name = active.map(|(_, n)| n).unwrap_or_default();
+            if self.last_posted_dirty != Some(dirty) || self.last_posted_name != active_name {
+                self.last_posted_dirty = Some(dirty);
+                self.last_posted_name = active_name.clone();
+                post_state_to_parent(dirty, &active_name);
+            }
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -551,7 +723,7 @@ impl eframe::App for WebShell {
     }
 }
 
-fn services(inbox: Inbox, place_inbox: PlaceInbox, cursor_pos: photocraft_ui_egui::CursorPosFn) -> Services {
+fn services(inbox: Inbox, place_inbox: PlaceInbox, cursor_pos: photocraft_ui_egui::CursorPosFn, embed_mode: bool) -> Services {
     Services {
         import: Some(Box::new(|name: &str, bytes: &[u8], opts: &photocraft_io::ImportOptions| {
             photocraft_io::import_with_options(name, bytes, opts).map(|r| (r.document, r.warnings)).map_err(|e| e.to_string())
@@ -595,9 +767,13 @@ fn services(inbox: Inbox, place_inbox: PlaceInbox, cursor_pos: photocraft_ui_egu
                 reply.send(Some(FileDialogAnswer::SaveTo(name)));
             }
         })),
-        write: Some(Box::new(|path: &str, bytes: &[u8]| download(path, bytes))),
-        // A download may be cancelled and never reports back: it doesn't save the document.
-        write_unconfirmed: true,
+        write: Some(if embed_mode {
+            Box::new(|path: &str, bytes: &[u8]| post_save_to_parent(path, bytes))
+        } else {
+            Box::new(|path: &str, bytes: &[u8]| download(path, bytes))
+        }),
+        // A download may be cancelled and never reports back; embed saves are handed straight to the host.
+        write_unconfirmed: !embed_mode,
         inbox: Some(inbox),
         place_inbox: Some(place_inbox),
         cursor_pos: Some(cursor_pos),
