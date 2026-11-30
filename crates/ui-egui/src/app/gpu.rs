@@ -96,7 +96,11 @@ impl PhotocraftApp {
         let changed = match result {
             Ok(()) => memo.remove(&key),
             Err((error, true)) if gpu.fault().is_none() => {
-                let now: chrono::DateTime<chrono::Utc> = std::time::SystemTime::now().into();
+                let now = web_time::SystemTime::now()
+                    .duration_since(web_time::UNIX_EPOCH)
+                    .ok()
+                    .and_then(|d| chrono::DateTime::<chrono::Utc>::from_timestamp(i64::try_from(d.as_secs()).ok()?, d.subsec_nanos()))
+                    .unwrap_or(chrono::DateTime::<chrono::Utc>::UNIX_EPOCH);
                 memo.remember(key, error, now.to_rfc3339());
                 true
             }
